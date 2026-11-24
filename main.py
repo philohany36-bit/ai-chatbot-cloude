@@ -310,7 +310,7 @@ def generate_reply(client: genai.Client, history: list, user_text: str) -> str:
     contents = history + [types.Content(role="user", parts=[types.Part(text=user_text)])]
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM_PROMPT,
-        tools=TOOLS,
+        # tools=TOOLS,
         temperature=0.6,
         max_output_tokens=2048,
         thinking_config=types.ThinkingConfig(thinking_budget=0),  # faster, fits serverless limits
