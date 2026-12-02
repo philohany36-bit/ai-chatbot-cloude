@@ -36,6 +36,7 @@ from google.genai import types
 # Configuration
 # --------------------------------------------------------------------------- #
 MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+FALLBACK_MODELS = ["gemini-flash-latest"]  # used only if the primary model returns 404
 MAX_MESSAGE_CHARS = 2000        # guardrail: max user message length
 MAX_HISTORY_MESSAGES = 30       # short-term memory window (user + model messages)
 SESSION_TTL_SECONDS = 2 * 60 * 60
@@ -301,7 +302,8 @@ def get_client() -> Optional[genai.Client]:
     if not api_key:
         return None
     if _client is None:
-        _client = genai.Client(api_key=api_key)
+        # Pin the API version: newer SDK defaults may call /v1, which can 404 for this model/tools.
+        _client = genai.Client(api_key=api_key, http_options=types.HttpOptions(api_version="v1beta"))
     return _client
 
 
@@ -310,13 +312,22 @@ def generate_reply(client: genai.Client, history: list, user_text: str) -> str:
     contents = history + [types.Content(role="user", parts=[types.Part(text=user_text)])]
     config = types.GenerateContentConfig(
         system_instruction=SYSTEM_PROMPT,
-        # tools=TOOLS,
+        tools=TOOLS,
         temperature=0.6,
         max_output_tokens=2048,
         thinking_config=types.ThinkingConfig(thinking_budget=0),  # faster, fits serverless limits
     )
-    response = client.models.generate_content(model=MODEL_NAME, contents=contents, config=config)
-    return (response.text or "").strip()
+    last_exc: Optional[Exception] = None
+    for model in dict.fromkeys([MODEL_NAME, *FALLBACK_MODELS]):  # de-duplicated, order kept
+        try:
+            response = client.models.generate_content(model=model, contents=contents, config=config)
+            return (response.text or "").strip()
+        except genai_errors.APIError as exc:
+            if getattr(exc, "code", None) != 404:  # only retry when the model is not found
+                raise
+            print(f"[nexura] model {model} returned 404, trying next fallback", flush=True)
+            last_exc = exc
+    raise last_exc
 
 
 # --------------------------------------------------------------------------- #
@@ -367,12 +378,14 @@ def chat(req: ChatRequest) -> JSONResponse:
         return JSONResponse(content={"reply": reply})
     except genai_errors.APIError as exc:
         code = getattr(exc, "code", None)
+        print(f"[nexura] Gemini API error {code}: {exc}", flush=True)
         if code == 429:
             return JSONResponse(status_code=429, content={"reply": fallback("rate", message)})
         if code in (400, 401, 403):  # bad / unauthorized key or request
             return JSONResponse(status_code=503, content={"reply": fallback("no_key", message)})
         return JSONResponse(status_code=502, content={"reply": fallback("error", message)})
-    except Exception:
+    except Exception as exc:
+        print(f"[nexura] Unexpected error: {type(exc).__name__}: {exc}", flush=True)
         return JSONResponse(status_code=500, content={"reply": fallback("error", message)})
 
 
